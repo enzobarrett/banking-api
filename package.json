@@ -7,7 +7,8 @@
     "build": "tsup",
     "start": "node --env-file=.env dist/server.js",
     "typecheck": "tsc --noEmit",
-    "db:types": "kysely-codegen --dialect=postgres --out-file=src/db/types.ts"
+    "db:types": "kysely-codegen --dialect=postgres --out-file=src/db/types.ts",
+    "migrate": "node --env-file=.env ./node_modules/.bin/node-pg-migrate up"
   },
   "dependencies": {
     "fastify": "^5.2.0",
