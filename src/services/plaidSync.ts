@@ -1,10 +1,9 @@
-// src/services/plaidSync.ts
 import { FastifyBaseLogger } from 'fastify';
 import { PlaidClient, PlaidEnvironment, Plaid } from 'plaid';
 import { Kysely, Transaction as KyselyTransaction, sql } from 'kysely';
 import { db } from '../db';
 import { DB } from '../db/types';
-import { OVERLAY_RULES } from '../config/overlayRules';
+import { OVERLAY_RULES, SWEEP_RULES } from '../config/overlayRules';
 import { forwardTransactionsToGnucash } from './gnucashForwarder';
 
 const plaidEnv =
@@ -16,6 +15,50 @@ const plaidEnv =
 const plaidClient = new PlaidClient({
     environment: plaidEnv,
 });
+
+/**
+ * Adjusts a single named virtual overlay balance by `delta` (+ adds, - subtracts).
+ */
+async function adjustSingleOverlay(
+    trx: KyselyTransaction<DB> | Kysely<DB>,
+    accountId: number,
+    overlayName: string,
+    delta: number
+) {
+    if (delta === 0) return;
+
+    await trx
+        .insertInto('account_overlays')
+        .values({
+            account_id: accountId,
+            name: overlayName,
+            amount: delta.toFixed(2),
+            updated_at: new Date(),
+        })
+        .onConflict((oc) =>
+            oc.columns(['account_id', 'name']).doUpdateSet({
+                amount: sql`account_overlays.amount + ${delta.toFixed(2)}::numeric`,
+                updated_at: new Date(),
+            })
+        )
+        .execute();
+}
+
+/**
+ * Returns the matching sweep overlay name if the transaction is an outflow matching SWEEP_RULES.
+ */
+function getMatchingSweepOverlay(
+    amount: number,
+    name: string,
+    merchantName: string | null | undefined
+): string | null {
+    // Plaid: positive amount = withdrawal / transfer out
+    if (amount <= 0) return null;
+
+    const haystack = `${merchantName ?? ''} ${name}`;
+    const rule = SWEEP_RULES.find((r) => r.pattern.test(haystack));
+    return rule ? rule.overlayName : null;
+}
 
 /**
  * Adjusts overlay balances for an account by a positive (allocate) or negative (reverse) deposit delta.
@@ -31,21 +74,7 @@ async function applyOverlayDelta(
         const allocation = Number((depositDelta * rule.percentage).toFixed(2));
         if (allocation === 0) continue;
 
-        await trx
-            .insertInto('account_overlays')
-            .values({
-                account_id: accountId,
-                name: rule.name,
-                amount: allocation.toFixed(2),
-                updated_at: new Date(),
-            })
-            .onConflict((oc) =>
-                oc.columns(['account_id', 'name']).doUpdateSet({
-                    amount: sql`account_overlays.amount + ${allocation.toFixed(2)}::numeric`,
-                    updated_at: new Date(),
-                })
-            )
-            .execute();
+        await adjustSingleOverlay(trx, accountId, rule.name, allocation);
     }
 }
 
@@ -133,18 +162,22 @@ async function syncSingleItem(
             accountIdMap.set(upserted.plaid_account_id, upserted.id);
         }
 
-        // A. Process removed transactions FIRST (reverses overlays if a pending deposit was replaced)
+        // A. Process removed transactions FIRST (reverses deposits and sweep subtractions)
         if (removedIds.length > 0) {
             const existingRemoved = await trx
                 .selectFrom('transactions')
-                .select(['account_id', 'amount', 'is_allocated'])
+                .select(['account_id', 'amount', 'name', 'merchant_name', 'is_allocated'])
                 .where('plaid_transaction_id', 'in', removedIds)
                 .execute();
 
             for (const oldTx of existingRemoved) {
+                const oldAmt = Number(oldTx.amount);
                 if (oldTx.is_allocated) {
-                    const oldDeposit = Math.abs(Number(oldTx.amount));
-                    await applyOverlayDelta(trx, oldTx.account_id, -oldDeposit);
+                    await applyOverlayDelta(trx, oldTx.account_id, -Math.abs(oldAmt));
+                }
+                const oldSweep = getMatchingSweepOverlay(oldAmt, oldTx.name, oldTx.merchant_name);
+                if (oldSweep) {
+                    await adjustSingleOverlay(trx, oldTx.account_id, oldSweep, Math.abs(oldAmt));
                 }
             }
 
@@ -154,7 +187,7 @@ async function syncSingleItem(
                 .execute();
         }
 
-        // B. Process newly added transactions (allocates immediately even if pending)
+        // B. Process newly added transactions (allocates deposits and subtracts matching sweeps)
         for (const tx of added) {
             const internalAccountId = accountIdMap.get(tx.account_id);
             if (!internalAccountId) continue;
@@ -180,28 +213,43 @@ async function syncSingleItem(
                 .returning('id')
                 .executeTakeFirst();
 
-            if (inserted && isDeposit) {
-                await applyOverlayDelta(trx, internalAccountId, Math.abs(tx.amount));
+            if (inserted) {
+                if (isDeposit) {
+                    await applyOverlayDelta(trx, internalAccountId, Math.abs(tx.amount));
+                }
+                const sweepOverlay = getMatchingSweepOverlay(tx.amount, tx.name, tx.merchant_name);
+                if (sweepOverlay) {
+                    await adjustSingleOverlay(trx, internalAccountId, sweepOverlay, -Math.abs(tx.amount));
+                }
             }
         }
 
-        // C. Process modified transactions (reverses old allocation if needed, applies new)
+        // C. Process modified transactions (reverses old allocation/sweep if needed, applies new)
         for (const tx of modified) {
             const existing = await trx
                 .selectFrom('transactions')
-                .select(['id', 'account_id', 'amount', 'is_allocated'])
+                .select(['id', 'account_id', 'amount', 'name', 'merchant_name', 'is_allocated'])
                 .where('plaid_transaction_id', '=', tx.transaction_id)
                 .executeTakeFirst();
 
             if (!existing) continue;
 
+            const oldAmt = Number(existing.amount);
             if (existing.is_allocated) {
-                await applyOverlayDelta(trx, existing.account_id, -Math.abs(Number(existing.amount)));
+                await applyOverlayDelta(trx, existing.account_id, -Math.abs(oldAmt));
+            }
+            const oldSweep = getMatchingSweepOverlay(oldAmt, existing.name, existing.merchant_name);
+            if (oldSweep) {
+                await adjustSingleOverlay(trx, existing.account_id, oldSweep, Math.abs(oldAmt));
             }
 
             const isDeposit = tx.amount < 0;
             if (isDeposit) {
                 await applyOverlayDelta(trx, existing.account_id, Math.abs(tx.amount));
+            }
+            const newSweep = getMatchingSweepOverlay(tx.amount, tx.name, tx.merchant_name);
+            if (newSweep) {
+                await adjustSingleOverlay(trx, existing.account_id, newSweep, -Math.abs(tx.amount));
             }
 
             await trx
@@ -234,7 +282,7 @@ async function syncSingleItem(
         }
     });
 
-    // 3. Forward new transactions to gnucash-api
+    // 3. Forward newly synced transactions to gnucash-api
     const candidateIds = [
         ...added.map((t) => t.transaction_id),
         ...modified.map((t) => t.transaction_id),
