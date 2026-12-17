@@ -5,6 +5,7 @@ import { Kysely, Transaction as KyselyTransaction, sql } from 'kysely';
 import { db } from '../db';
 import { DB } from '../db/types';
 import { OVERLAY_RULES } from '../config/overlayRules';
+import { forwardTransactionsToGnucash } from './gnucashForwarder';
 
 const plaidEnv =
     process.env.PLAID_ENV === 'production'
@@ -232,6 +233,13 @@ async function syncSingleItem(
                 .execute();
         }
     });
+
+    // 3. Forward new transactions to gnucash-api
+    const candidateIds = [
+        ...added.map((t) => t.transaction_id),
+        ...modified.map((t) => t.transaction_id),
+    ];
+    await forwardTransactionsToGnucash(log, candidateIds);
 
     log.info(
         {
