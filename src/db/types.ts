@@ -25,6 +25,8 @@ export interface AccountOverlays {
 export interface Accounts {
   available_balance: Generated<Numeric>;
   current_balance: Generated<Numeric>;
+  gnucash_account: string | null;
+  gnucash_db: string | null;
   id: Generated<number>;
   iso_currency_code: Generated<string | null>;
   mask: string | null;
