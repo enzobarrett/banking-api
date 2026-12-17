@@ -1,5 +1,5 @@
 import type { FastifyBaseLogger } from 'fastify';
-import { db } from '../db/index.js';
+import { db } from '../db';
 
 export async function forwardTransactionsToGnucash(
     log: FastifyBaseLogger,
