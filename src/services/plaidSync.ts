@@ -4,7 +4,11 @@ import { Kysely, Transaction as KyselyTransaction, sql } from 'kysely';
 import { db } from '../db';
 import { DB } from '../db/types';
 import { OVERLAY_RULES, SWEEP_RULES } from '../config/overlayRules';
-import { forwardTransactionsToGnucash } from './gnucashForwarder';
+import {
+    forwardTransactionsToGnucash,
+    modifyTransactionsInGnucash,
+    removeTransactionsFromGnucash,
+} from './gnucashForwarder';
 
 const plaidEnv =
     process.env.PLAID_ENV === 'production'
@@ -128,6 +132,9 @@ async function syncSingleItem(
         cursor = data.next_cursor;
     }
 
+    const addedIds: string[] = [];
+    const amountChangedIds: string[] = [];
+
     // 2. Apply account updates, transactions, overlay rules, and cursor atomically
     await db.transaction().execute(async (trx) => {
         const accountIdMap = new Map<string, number>();
@@ -214,6 +221,7 @@ async function syncSingleItem(
                 .executeTakeFirst();
 
             if (inserted) {
+                addedIds.push(tx.transaction_id);
                 if (isDeposit) {
                     await applyOverlayDelta(trx, internalAccountId, Math.abs(tx.amount));
                 }
@@ -252,6 +260,10 @@ async function syncSingleItem(
                 await adjustSingleOverlay(trx, existing.account_id, newSweep, -Math.abs(tx.amount));
             }
 
+            if (Math.round(oldAmt * 100) !== Math.round(tx.amount * 100)) {
+                amountChangedIds.push(tx.transaction_id);
+            }
+
             await trx
                 .updateTable('transactions')
                 .set({
@@ -282,12 +294,10 @@ async function syncSingleItem(
         }
     });
 
-    // 3. Forward newly synced transactions to gnucash-api
-    const candidateIds = [
-        ...added.map((t) => t.transaction_id),
-        ...modified.map((t) => t.transaction_id),
-    ];
-    await forwardTransactionsToGnucash(log, candidateIds);
+    // 3. Forward newly synced, modified, and removed transactions to gnucash-api
+    await forwardTransactionsToGnucash(log, addedIds);
+    await modifyTransactionsInGnucash(log, amountChangedIds);
+    await removeTransactionsFromGnucash(log, removedIds);
 
     log.info(
         {
